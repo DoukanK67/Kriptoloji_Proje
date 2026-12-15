@@ -6,8 +6,8 @@ import socket
 import threading
 from dataclasses import dataclass, field
 
-from Crypto.interfaces import KeyExchangeProvider
-from protocol import KeyExchangeAlgorithm, SecurityMode
+from Crypto.interfaces import KeyExchangeProvider, validate_aes_inputs
+from protocol import KeyExchangeAlgorithm, PacketHeader, SecurityMode, send_packet
 
 
 class SessionError(ValueError):
@@ -77,3 +77,65 @@ class SessionManager:
         """Return the number of currently registered client sessions."""
         with self._lock:
             return len(self._sessions)
+
+    def _require_session(self, client_id: str) -> ClientSession:
+        """Look up an active session under the registry lock or raise SessionError."""
+        session = self._sessions.get(client_id)
+        if session is None:
+            raise SessionError(f"Client '{client_id}' is not connected")
+        return session
+
+    def set_pending_kex(
+        self,
+        client_id: str,
+        algorithm: str,
+        provider: KeyExchangeProvider,
+    ) -> ClientSession:
+        """Store an in-progress key exchange provider until handshake finishes."""
+        if not isinstance(provider, KeyExchangeProvider):
+            raise TypeError("provider must implement KeyExchangeProvider")
+        with self._lock:
+            session = self._require_session(client_id)
+            session.mode = SecurityMode.UNSAFE.value
+            session.algorithm = algorithm
+            session.aes_key = None
+            session.pending_kex = provider
+            return session
+
+    def activate_session_key(
+        self,
+        client_id: str,
+        algorithm: str,
+        aes_key: bytes,
+    ) -> ClientSession:
+        """Switch a client session into SAFE mode with its negotiated AES-128 key."""
+        validate_aes_inputs(aes_key)
+        with self._lock:
+            session = self._require_session(client_id)
+            session.mode = SecurityMode.SAFE.value
+            session.algorithm = algorithm
+            session.aes_key = bytes(aes_key)
+            session.pending_kex = None
+            return session
+
+    def clear_crypto_state(self, client_id: str) -> ClientSession:
+        """Reset a client session back to UNSAFE mode without an active AES key."""
+        with self._lock:
+            session = self._require_session(client_id)
+            session.mode = SecurityMode.UNSAFE.value
+            session.algorithm = KeyExchangeAlgorithm.NONE.value
+            session.aes_key = None
+            session.pending_kex = None
+            return session
+
+    def send_to_client(
+        self,
+        client_id: str,
+        header: PacketHeader,
+        payload: bytes = b"",
+    ) -> int:
+        """Send one complete frame to `client_id` serialized by its send_lock."""
+        with self._lock:
+            session = self._require_session(client_id)
+        with session.send_lock:
+            return send_packet(session.sock, header, payload)
