@@ -18,7 +18,7 @@ SERVER_SENDER_ID = "SERVER"
 
 
 class HandshakeHandler:
-    """Processes REGISTER and Server-first SAFE handshake initiation packets."""
+    """Processes REGISTER and Server-first SAFE handshake packets."""
 
     def __init__(self, sessions: SessionManager, registry: CryptoRegistry) -> None:
         self._sessions = sessions
@@ -99,3 +99,56 @@ class HandshakeHandler:
         )
         self._sessions.send_to_client(client_id, resp_header, server_public_bytes)
         return True
+
+    def handle_handshake_complete(
+        self,
+        header: PacketHeader,
+        payload: bytes,
+        client_id: str,
+    ) -> bool:
+        """Finalize SAFE handshake with client payload, activate AES key, and send ACK."""
+        session = self._sessions.get_session(client_id)
+        if session is None:
+            return False
+
+        if session.pending_kex is None:
+            self._send_error(
+                client_id,
+                "No pending handshake; send HANDSHAKE_INIT first",
+            )
+            return False
+
+        if header.algorithm != session.algorithm:
+            self._sessions.clear_crypto_state(client_id)
+            self._send_error(
+                client_id,
+                f"Algorithm mismatch: expected '{session.algorithm}', got '{header.algorithm}'",
+            )
+            return False
+
+        try:
+            aes_key = session.pending_kex.server_finalize(payload)
+            self._sessions.activate_session_key(client_id, session.algorithm, aes_key)
+        except Exception as exc:
+            self._sessions.clear_crypto_state(client_id)
+            self._send_error(client_id, f"Handshake finalization failed: {exc}")
+            return False
+
+        ack_header = PacketHeader(
+            packet_type=PacketType.ACK.value,
+            mode=SecurityMode.SAFE.value,
+            algorithm=session.algorithm,
+            sender_id=SERVER_SENDER_ID,
+            target_id=client_id,
+        )
+        self._sessions.send_to_client(client_id, ack_header)
+        return True
+
+    def handle_packet(self, header: PacketHeader, payload: bytes, client_id: str) -> bool:
+        """Dispatch registered client handshake packets to the matching handler."""
+        if header.packet_type == PacketType.HANDSHAKE_INIT.value:
+            return self.handle_handshake_init(header, client_id)
+        if header.packet_type == PacketType.HANDSHAKE_COMPLETE.value:
+            return self.handle_handshake_complete(header, payload, client_id)
+        self._send_error(client_id, f"Unsupported handshake packet: {header.packet_type}")
+        return False
