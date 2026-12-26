@@ -7,9 +7,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from Crypto.interfaces import SymmetricCipher
 from Server.handshake import SERVER_SENDER_ID
-from Server.registry import CryptoRegistry
-from Server.session_manager import SessionManager
+from Server.registry import CryptoRegistry, CryptoUnavailableError
+from Server.router import decrypt_session_payload, encrypt_for_session
+from Server.session_manager import ClientSession, SessionManager
 from protocol import (
     KeyExchangeAlgorithm,
     PacketHeader,
@@ -39,6 +41,7 @@ class PendingPdfTransfer:
     filename: str
     mode: str
     total_chunks: int
+    algorithm: str = KeyExchangeAlgorithm.NONE.value
     extra: dict = field(default_factory=dict)
     chunks: dict[int, bytes] = field(default_factory=dict)
 
@@ -61,6 +64,14 @@ class FileTransferHandler:
         self._log = log_fn
         self._lock = threading.Lock()
         self._active_transfers: dict[str, PendingPdfTransfer] = {}
+
+    def _get_cipher(self) -> SymmetricCipher:
+        return self._registry.get_cipher(self._aes_mode)
+
+    def _target_wire_mode(self, target: ClientSession | None) -> tuple[str, str]:
+        if target is not None and target.mode == SecurityMode.SAFE.value and target.aes_key is not None:
+            return SecurityMode.SAFE.value, target.algorithm
+        return SecurityMode.UNSAFE.value, KeyExchangeAlgorithm.NONE.value
 
     def _send_error(self, target_id: str, reason: str) -> None:
         self._sessions.send_to_client(
@@ -131,16 +142,22 @@ class FileTransferHandler:
             self._send_error(sender_id, "total_chunks cannot be negative")
             return False
 
-        if header.mode == SecurityMode.SAFE.value:
-            self._send_error(sender_id, "SAFE-mode PDF transfer will be enabled in Step 13")
+        if header.mode == SecurityMode.SAFE.value and sender.aes_key is None:
+            self._send_error(sender_id, f"Client '{sender_id}' has no active SAFE-mode AES key")
             return False
 
+        algorithm = (
+            sender.algorithm
+            if header.mode == SecurityMode.SAFE.value
+            else KeyExchangeAlgorithm.NONE.value
+        )
         transfer = PendingPdfTransfer(
             sender_id=sender_id,
             target_id=target_id,
             filename=safe_name,
             mode=header.mode,
             total_chunks=header.total_chunks,
+            algorithm=algorithm,
             extra=dict(header.extra),
         )
         with self._lock:
@@ -152,10 +169,12 @@ class FileTransferHandler:
         )
 
         if target_id != SERVER_SENDER_ID:
+            target = self._sessions.get_session(target_id)
+            out_mode, out_alg = self._target_wire_mode(target)
             fwd_header = PacketHeader(
                 packet_type=PacketType.PDF_START.value,
-                mode=SecurityMode.UNSAFE.value,
-                algorithm=KeyExchangeAlgorithm.NONE.value,
+                mode=out_mode,
+                algorithm=out_alg,
                 sender_id=sender_id,
                 target_id=target_id,
                 total_chunks=header.total_chunks,
@@ -166,7 +185,11 @@ class FileTransferHandler:
         return True
 
     def handle_pdf_chunk(self, header: PacketHeader, payload: bytes, sender_id: str) -> bool:
-        """Buffer one PDF chunk on the Server and forward it in UNSAFE mode."""
+        """Buffer one PDF chunk on the Server (decrypting in SAFE mode) and forward it."""
+        sender = self._sessions.get_session(sender_id)
+        if sender is None:
+            return False
+
         with self._lock:
             transfer = self._active_transfers.get(sender_id)
         if transfer is None:
@@ -177,21 +200,52 @@ class FileTransferHandler:
             self._send_error(sender_id, "chunk_index cannot be negative")
             return False
 
-        with self._lock:
-            transfer.chunks[header.chunk_index] = payload
-
-        if transfer.target_id != SERVER_SENDER_ID and self._sessions.get_session(transfer.target_id) is not None:
-            fwd_header = PacketHeader(
-                packet_type=PacketType.PDF_CHUNK.value,
-                mode=SecurityMode.UNSAFE.value,
-                algorithm=KeyExchangeAlgorithm.NONE.value,
-                sender_id=sender_id,
-                target_id=transfer.target_id,
-                chunk_index=header.chunk_index,
-                total_chunks=transfer.total_chunks,
-                filename=transfer.filename,
+        if header.mode != transfer.mode:
+            self._send_error(
+                sender_id,
+                f"Chunk mode mismatch: expected '{transfer.mode}', got '{header.mode}'",
             )
-            self._sessions.send_to_client(transfer.target_id, fwd_header, payload)
+            return False
+
+        try:
+            plaintext_chunk = decrypt_session_payload(sender, header, payload, self._get_cipher)
+        except (CryptoUnavailableError, ValueError) as exc:
+            self.clear_sender_transfer(sender_id)
+            self._send_error(sender_id, f"Failed to decrypt PDF chunk: {exc}")
+            return False
+
+        with self._lock:
+            transfer.chunks[header.chunk_index] = plaintext_chunk
+
+        if transfer.target_id != SERVER_SENDER_ID:
+            target = self._sessions.get_session(transfer.target_id)
+            if target is not None:
+                try:
+                    out_mode, out_alg, out_iv_hex, out_payload = encrypt_for_session(
+                        target,
+                        plaintext_chunk,
+                        self._get_cipher,
+                    )
+                except (CryptoUnavailableError, ValueError) as exc:
+                    self.clear_sender_transfer(sender_id)
+                    self._send_error(
+                        sender_id,
+                        f"Failed to encrypt PDF chunk for '{transfer.target_id}': {exc}",
+                    )
+                    return False
+
+                fwd_header = PacketHeader(
+                    packet_type=PacketType.PDF_CHUNK.value,
+                    mode=out_mode,
+                    algorithm=out_alg,
+                    sender_id=sender_id,
+                    target_id=transfer.target_id,
+                    iv_hex=out_iv_hex,
+                    chunk_index=header.chunk_index,
+                    total_chunks=transfer.total_chunks,
+                    filename=transfer.filename,
+                )
+                self._sessions.send_to_client(transfer.target_id, fwd_header, out_payload)
         return True
 
     def handle_pdf_end(self, header: PacketHeader, sender_id: str) -> bool:
@@ -216,23 +270,26 @@ class FileTransferHandler:
             f"[{transfer.mode}] PDF saved ({len(ordered_bytes)} bytes): {saved_path.as_posix()}"
         )
 
-        if transfer.target_id != SERVER_SENDER_ID and self._sessions.get_session(transfer.target_id) is not None:
-            end_header = PacketHeader(
-                packet_type=PacketType.PDF_END.value,
-                mode=SecurityMode.UNSAFE.value,
-                algorithm=KeyExchangeAlgorithm.NONE.value,
-                sender_id=sender_id,
-                target_id=transfer.target_id,
-                total_chunks=len(transfer.chunks),
-                filename=transfer.filename,
-                extra=dict(header.extra),
-            )
-            self._sessions.send_to_client(transfer.target_id, end_header)
+        if transfer.target_id != SERVER_SENDER_ID:
+            target = self._sessions.get_session(transfer.target_id)
+            if target is not None:
+                out_mode, out_alg = self._target_wire_mode(target)
+                end_header = PacketHeader(
+                    packet_type=PacketType.PDF_END.value,
+                    mode=out_mode,
+                    algorithm=out_alg,
+                    sender_id=sender_id,
+                    target_id=transfer.target_id,
+                    total_chunks=len(transfer.chunks),
+                    filename=transfer.filename,
+                    extra=dict(header.extra),
+                )
+                self._sessions.send_to_client(transfer.target_id, end_header)
 
         self._send_ack(
             sender_id,
             transfer.mode,
-            KeyExchangeAlgorithm.NONE.value,
+            transfer.algorithm,
             extra={"saved_path": saved_path.as_posix(), "bytes": len(ordered_bytes)},
         )
         return True
