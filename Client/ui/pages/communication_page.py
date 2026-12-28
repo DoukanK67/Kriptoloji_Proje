@@ -41,7 +41,12 @@ class CommunicationPage(BasePage):
 
     def _build_ui(self):
 
-        root = ctk.CTkFrame(self, fg_color="transparent")
+        root = ctk.CTkScrollableFrame(
+            self,
+            fg_color="transparent",
+            scrollbar_button_color=self.colors["border"],
+            scrollbar_button_hover_color=self.colors["blue"],
+        )
         root.pack(fill="both", expand=True)
 
         top = ctk.CTkFrame(root, fg_color="transparent")
@@ -55,7 +60,7 @@ class CommunicationPage(BasePage):
         self._build_client_card(top, "CLIENT-02", 2)
 
         lower = ctk.CTkFrame(root, fg_color="transparent")
-        lower.pack(fill="both", expand=True)
+        lower.pack(fill="x", pady=(0, 8))
 
         lower.grid_columnconfigure(0, weight=1)
         lower.grid_columnconfigure(1, weight=1)
@@ -65,7 +70,7 @@ class CommunicationPage(BasePage):
         self._build_pdf_card(lower)
 
         terminal_card = self.create_card(root, "SİSTEM KAYITLARI")
-        terminal_card.pack(fill="both", expand=True, pady=(10, 0))
+        terminal_card.pack(fill="x", pady=(4, 10))
 
         terminal_top = ctk.CTkFrame(
             terminal_card,
@@ -83,12 +88,11 @@ class CommunicationPage(BasePage):
 
         self.terminal = ctk.CTkTextbox(
             terminal_card,
-            height=170,
+            height=160,
             wrap="word"
         )
         self.terminal.pack(
-            fill="both",
-            expand=True,
+            fill="x",
             padx=10,
             pady=10
         )
@@ -254,12 +258,11 @@ class CommunicationPage(BasePage):
         )
         self.mode_label.pack(pady=3)
 
-        self.message_input = ctk.CTkTextbox(card, height=100)
+        self.message_input = ctk.CTkTextbox(card, height=85)
         self.message_input.pack(
-            fill="both",
-            expand=True,
+            fill="x",
             padx=10,
-            pady=8
+            pady=6
         )
 
         ctk.CTkButton(
@@ -339,12 +342,11 @@ class CommunicationPage(BasePage):
 
         self.recent_operations = ctk.CTkTextbox(
             card,
-            height=105,
+            height=95,
             wrap="word"
         )
         self.recent_operations.pack(
-            fill="both",
-            expand=True,
+            fill="x",
             padx=10,
             pady=(0, 10)
         )
