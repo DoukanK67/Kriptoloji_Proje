@@ -1,1 +1,3 @@
-"""RSA-2048 key exchange module implementing KeyExchangeProvider (owned by Member 1)."""
+from Crypto.RSA.rsa_kex import RSAKeyExchange
+
+__all__ = ["RSAKeyExchange"]
