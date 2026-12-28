@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+import tkinter as tk
 import customtkinter as ctk
-from tkinter import filedialog
+from tkinter import filedialog, ttk
 
 from Client.ui.base_page import BasePage
 from Client.network_client import NetworkClient
@@ -35,22 +36,113 @@ class CommunicationPage(BasePage):
         self._alive = True
         self._pdf_incoming = {}
         self._recent_items = []
+        self._last_scrollregion = None
 
         self._build_ui()
         self.after(250, self.poll_events)
 
+    def _on_inner_configure(self, event):
+        region = (0, 0, max(1, event.width), max(1, event.height))
+        if region != self._last_scrollregion:
+            self._last_scrollregion = region
+            self._scroll_canvas.configure(scrollregion=region)
+
+    def _on_canvas_configure(self, event):
+        self._scroll_canvas.itemconfigure(
+            self._canvas_window_id,
+            width=event.width,
+        )
+
+    def _on_mousewheel(self, event):
+        if not self._alive or not self.winfo_exists() or not self.winfo_ismapped():
+            return
+
+        widget = event.widget
+        inside_self = False
+        while widget is not None:
+            if isinstance(widget, (tk.Text, ctk.CTkTextbox)):
+                return
+            if widget is self:
+                inside_self = True
+                break
+            widget = getattr(widget, "master", None)
+
+        if not inside_self:
+            return
+
+        if self._scroll_canvas.yview() == (0.0, 1.0):
+            return
+
+        delta = getattr(event, "delta", 0)
+        if delta == 0:
+            return
+
+        steps = int(-1 * (delta / 120))
+        if steps == 0:
+            steps = -1 if delta > 0 else 1
+        self._scroll_canvas.yview_scroll(steps, "units")
+
     def _build_ui(self):
 
-        root = ctk.CTkScrollableFrame(
-            self,
-            fg_color="transparent",
-            scrollbar_button_color=self.colors["border"],
-            scrollbar_button_hover_color=self.colors["blue"],
+        scroll_wrapper = ctk.CTkFrame(self, fg_color="transparent")
+        scroll_wrapper.pack(fill="both", expand=True)
+        scroll_wrapper.grid_columnconfigure(0, weight=1)
+        scroll_wrapper.grid_rowconfigure(0, weight=1)
+
+        style = ttk.Style(scroll_wrapper)
+        style.theme_use("clam")
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            background=self.colors["border"],
+            troughcolor=self.colors["background"],
+            bordercolor=self.colors["background"],
+            darkcolor=self.colors["border"],
+            lightcolor=self.colors["border"],
+            arrowcolor=self.colors["muted"],
+            gripcount=0,
         )
-        root.pack(fill="both", expand=True)
+        style.map(
+            "Dark.Vertical.TScrollbar",
+            background=[
+                ("active", self.colors["blue"]),
+                ("pressed", self.colors["blue"]),
+            ],
+        )
+
+        self._scroll_canvas = tk.Canvas(
+            scroll_wrapper,
+            bg=self.colors["background"],
+            highlightthickness=0,
+            bd=0,
+            yscrollincrement=20,
+        )
+        self._scrollbar = ttk.Scrollbar(
+            scroll_wrapper,
+            orient="vertical",
+            command=self._scroll_canvas.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self._scroll_canvas.configure(yscrollcommand=self._scrollbar.set)
+
+        self._scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        self._scrollbar.grid(row=0, column=1, sticky="ns")
+
+        root = ctk.CTkFrame(
+            self._scroll_canvas,
+            fg_color=self.colors["background"],
+        )
+        self._canvas_window_id = self._scroll_canvas.create_window(
+            (0, 0),
+            window=root,
+            anchor="nw",
+        )
+
+        root.bind("<Configure>", self._on_inner_configure)
+        self._scroll_canvas.bind("<Configure>", self._on_canvas_configure)
+        self._scroll_canvas.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
 
         top = ctk.CTkFrame(root, fg_color="transparent")
-        top.pack(fill="x", pady=(0, 10))
+        top.pack(fill="x", pady=(0, 6))
 
         for i in range(3):
             top.grid_columnconfigure(i, weight=1)
@@ -60,7 +152,7 @@ class CommunicationPage(BasePage):
         self._build_client_card(top, "CLIENT-02", 2)
 
         lower = ctk.CTkFrame(root, fg_color="transparent")
-        lower.pack(fill="x", pady=(0, 8))
+        lower.pack(fill="x", pady=(0, 6))
 
         lower.grid_columnconfigure(0, weight=1)
         lower.grid_columnconfigure(1, weight=1)
@@ -88,7 +180,7 @@ class CommunicationPage(BasePage):
 
         self.terminal = ctk.CTkTextbox(
             terminal_card,
-            height=160,
+            height=150,
             wrap="word"
         )
         self.terminal.pack(
@@ -258,7 +350,7 @@ class CommunicationPage(BasePage):
         )
         self.mode_label.pack(pady=3)
 
-        self.message_input = ctk.CTkTextbox(card, height=85)
+        self.message_input = ctk.CTkTextbox(card, height=75)
         self.message_input.pack(
             fill="x",
             padx=10,
@@ -342,7 +434,7 @@ class CommunicationPage(BasePage):
 
         self.recent_operations = ctk.CTkTextbox(
             card,
-            height=95,
+            height=80,
             wrap="word"
         )
         self.recent_operations.pack(
